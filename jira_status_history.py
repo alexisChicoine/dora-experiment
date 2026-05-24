@@ -218,6 +218,8 @@ DORA_VIEWS: dict[str, str] = {
     """,
 }
 
+DORA_UNIFIED_SUMMARY_VIEW = (REPO_ROOT / "dora_unified_summary_view.sql").read_text()
+
 
 def env(name: str, default: str | None = None) -> str:
     value = os.getenv(name, default)
@@ -553,6 +555,7 @@ def ensure_duckdb_table(conn: duckdb.DuckDBPyConnection) -> None:
 def ensure_duckdb_views(conn: duckdb.DuckDBPyConnection) -> None:
     for sql in DORA_VIEWS.values():
         conn.execute(sql)
+    conn.execute(DORA_UNIFIED_SUMMARY_VIEW)
 
 
 def print_query_table(conn: duckdb.DuckDBPyConnection, title: str, sql: str) -> None:
@@ -814,6 +817,14 @@ def print_dora_stats(conn: duckdb.DuckDBPyConnection) -> None:
         (
             "Weekly throughput",
             "SELECT * FROM v_dora_weekly_throughput",
+        ),
+        (
+            "Unified summary (all report sections)",
+            "SELECT report_section, pr_author_login, jira_issue_key, interval_label, "
+            "merge_date, merge_week, sample_size, mean_minutes, median_minutes, "
+            "prs_merged, distinct_issues, contributors, avg_lead_time_minutes "
+            "FROM v_dora_unified_summary "
+            "ORDER BY report_section, pr_author_login NULLS LAST, merge_date DESC NULLS LAST",
         ),
     ]
     print("\n" + "=" * 60)
