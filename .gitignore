@@ -1,4 +1,5 @@
 .env
+metrics.duckdb
 .venv/
 venv/
 __pycache__/
