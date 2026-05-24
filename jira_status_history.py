@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parent
 load_dotenv(REPO_ROOT / ".env", override=True)
 
 DUCKDB_TABLE = "dora_pr_metrics"
+NO_PR_NUMBER = 0  # sentinel for issues with no linked PR (GitHub PRs start at #1)
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class StatusChange:
 @dataclass
 class IssueMetrics:
     jira_issue_key: str
+    jira_issue_url: str
     pr_number: int | None
     pr_url: str | None
     pr_author_login: str | None
@@ -45,6 +47,176 @@ class IssueMetrics:
     minutes_jira_to_pr_ready: float | None
     minutes_pr_ready_to_merged: float | None
     minutes_jira_to_merged: float | None
+
+
+SCHEMA_VERSION = 3
+
+# DuckDB views (recreated on every collect / stats run)
+DORA_VIEWS: dict[str, str] = {
+    "v_dora_merged_prs": """
+        CREATE OR REPLACE VIEW v_dora_merged_prs AS
+        SELECT *
+        FROM dora_pr_metrics
+        WHERE pr_number > 0
+          AND pr_merged_at IS NOT NULL
+    """,
+    "v_dora_all_prs": """
+        CREATE OR REPLACE VIEW v_dora_all_prs AS
+        SELECT *
+        FROM dora_pr_metrics
+        WHERE pr_number > 0
+    """,
+    "v_dora_interval_long": """
+        CREATE OR REPLACE VIEW v_dora_interval_long AS
+        SELECT
+            jira_issue_key,
+            jira_issue_url,
+            pr_number,
+            pr_author_login,
+            'jira_to_pr_ready' AS interval_name,
+            'Jira In Progress → PR ready for review' AS interval_label,
+            minutes_jira_to_pr_ready AS minutes
+        FROM v_dora_all_prs
+        WHERE minutes_jira_to_pr_ready IS NOT NULL
+        UNION ALL
+        SELECT
+            jira_issue_key,
+            jira_issue_url,
+            pr_number,
+            pr_author_login,
+            'pr_ready_to_merged',
+            'PR ready for review → merged',
+            minutes_pr_ready_to_merged
+        FROM v_dora_merged_prs
+        WHERE minutes_pr_ready_to_merged IS NOT NULL
+        UNION ALL
+        SELECT
+            jira_issue_key,
+            jira_issue_url,
+            pr_number,
+            pr_author_login,
+            'jira_to_merged',
+            'Jira In Progress → merged (lead time)',
+            minutes_jira_to_merged
+        FROM v_dora_merged_prs
+        WHERE minutes_jira_to_merged IS NOT NULL
+    """,
+    "v_dora_interval_stats": """
+        CREATE OR REPLACE VIEW v_dora_interval_stats AS
+        SELECT
+            interval_name,
+            max(interval_label) AS interval_label,
+            count(*)::INTEGER AS sample_size,
+            round(avg(minutes), 2) AS mean_minutes,
+            round(median(minutes), 2) AS median_minutes,
+            round(quantile_cont(minutes, 0.75), 2) AS p75_minutes,
+            round(quantile_cont(minutes, 0.90), 2) AS p90_minutes,
+            round(quantile_cont(minutes, 0.95), 2) AS p95_minutes,
+            round(min(minutes), 2) AS min_minutes,
+            round(max(minutes), 2) AS max_minutes,
+            round(stddev_pop(minutes), 2) AS stddev_minutes
+        FROM v_dora_interval_long
+        GROUP BY interval_name
+        ORDER BY
+            CASE interval_name
+                WHEN 'jira_to_pr_ready' THEN 1
+                WHEN 'pr_ready_to_merged' THEN 2
+                WHEN 'jira_to_merged' THEN 3
+            END
+    """,
+    "v_dora_user_interval_stats": """
+        CREATE OR REPLACE VIEW v_dora_user_interval_stats AS
+        SELECT
+            pr_author_login,
+            interval_name,
+            max(interval_label) AS interval_label,
+            count(*)::INTEGER AS sample_size,
+            round(avg(minutes), 2) AS mean_minutes,
+            round(median(minutes), 2) AS median_minutes,
+            round(quantile_cont(minutes, 0.90), 2) AS p90_minutes,
+            round(min(minutes), 2) AS min_minutes,
+            round(max(minutes), 2) AS max_minutes
+        FROM v_dora_interval_long
+        WHERE pr_author_login IS NOT NULL
+        GROUP BY pr_author_login, interval_name
+        ORDER BY pr_author_login,
+            CASE interval_name
+                WHEN 'jira_to_pr_ready' THEN 1
+                WHEN 'pr_ready_to_merged' THEN 2
+                WHEN 'jira_to_merged' THEN 3
+            END
+    """,
+    "v_dora_merges_per_day_user": """
+        CREATE OR REPLACE VIEW v_dora_merges_per_day_user AS
+        SELECT
+            pr_author_login,
+            cast(pr_merged_at AS DATE) AS merge_date,
+            count(*)::INTEGER AS prs_merged,
+            count(DISTINCT jira_issue_key)::INTEGER AS distinct_issues,
+            round(avg(minutes_jira_to_merged), 2) AS avg_lead_time_minutes,
+            round(median(minutes_jira_to_merged), 2) AS median_lead_time_minutes
+        FROM v_dora_merged_prs
+        WHERE pr_author_login IS NOT NULL
+        GROUP BY pr_author_login, cast(pr_merged_at AS DATE)
+        ORDER BY merge_date DESC, prs_merged DESC
+    """,
+    "v_dora_deployment_frequency": """
+        CREATE OR REPLACE VIEW v_dora_deployment_frequency AS
+        SELECT
+            cast(pr_merged_at AS DATE) AS merge_date,
+            count(*)::INTEGER AS prs_merged,
+            count(DISTINCT pr_author_login)::INTEGER AS contributors,
+            count(DISTINCT jira_issue_key)::INTEGER AS distinct_issues,
+            round(avg(minutes_jira_to_merged), 2) AS avg_lead_time_minutes,
+            round(median(minutes_jira_to_merged), 2) AS median_lead_time_minutes
+        FROM v_dora_merged_prs
+        GROUP BY cast(pr_merged_at AS DATE)
+        ORDER BY merge_date DESC
+    """,
+    "v_dora_user_summary": """
+        CREATE OR REPLACE VIEW v_dora_user_summary AS
+        SELECT
+            pr_author_login,
+            count(*)::INTEGER AS prs_merged,
+            count(DISTINCT jira_issue_key)::INTEGER AS distinct_issues,
+            min(cast(pr_merged_at AS DATE)) AS first_merge_date,
+            max(cast(pr_merged_at AS DATE)) AS last_merge_date,
+            round(avg(minutes_jira_to_merged), 2) AS avg_lead_time_minutes,
+            round(median(minutes_jira_to_merged), 2) AS median_lead_time_minutes,
+            round(avg(minutes_pr_ready_to_merged), 2) AS avg_review_to_merge_minutes,
+            round(avg(minutes_jira_to_pr_ready), 2) AS avg_start_to_ready_minutes
+        FROM v_dora_merged_prs
+        WHERE pr_author_login IS NOT NULL
+        GROUP BY pr_author_login
+        ORDER BY prs_merged DESC
+    """,
+    "v_dora_issue_pr_count": """
+        CREATE OR REPLACE VIEW v_dora_issue_pr_count AS
+        SELECT
+            jira_issue_key,
+            jira_issue_url,
+            count(*)::INTEGER AS pr_count,
+            count(*) FILTER (WHERE pr_merged_at IS NOT NULL)::INTEGER AS merged_pr_count,
+            count(*) FILTER (WHERE pr_merged_at IS NULL)::INTEGER AS open_or_unmerged_pr_count,
+            round(max(minutes_jira_to_merged), 2) AS max_lead_time_minutes
+        FROM dora_pr_metrics
+        WHERE pr_number > 0
+        GROUP BY jira_issue_key, jira_issue_url
+        ORDER BY pr_count DESC, jira_issue_key
+    """,
+    "v_dora_weekly_throughput": """
+        CREATE OR REPLACE VIEW v_dora_weekly_throughput AS
+        SELECT
+            strftime(cast(pr_merged_at AS DATE), '%Y-W%V') AS merge_week,
+            min(cast(pr_merged_at AS DATE)) AS week_start_date,
+            count(*)::INTEGER AS prs_merged,
+            count(DISTINCT pr_author_login)::INTEGER AS contributors,
+            count(DISTINCT jira_issue_key)::INTEGER AS distinct_issues
+        FROM v_dora_merged_prs
+        GROUP BY strftime(cast(pr_merged_at AS DATE), '%Y-W%V')
+        ORDER BY week_start_date DESC
+    """,
+}
 
 
 def env(name: str, default: str | None = None) -> str:
@@ -84,6 +256,10 @@ def minutes_between(start: datetime | None, end: datetime | None) -> float | Non
 
 def connect_jira(site: str, email: str, token: str) -> JIRA:
     return JIRA(server=site.rstrip("/"), basic_auth=(email, token))
+
+
+def jira_issue_url(site: str, issue_key: str) -> str:
+    return f"{site.rstrip('/')}/browse/{issue_key}"
 
 
 def gh_env() -> dict[str, str]:
@@ -176,8 +352,8 @@ def first_jira_in_progress(
     return min(matches) if matches else None
 
 
-def find_pull_request(github_repo: str, issue_key: str) -> dict[str, Any] | None:
-    """Find the most recently created PR linked to the Jira issue key."""
+def find_pull_requests(github_repo: str, issue_key: str) -> list[dict[str, Any]]:
+    """Find all PRs linked to the Jira issue key (title or branch name)."""
     search_fields = "number,title,url,createdAt,isDraft,author"
     list_fields = "number,title,url,createdAt,isDraft,author,headRefName"
     prs: list[dict[str, Any]] = []
@@ -224,19 +400,13 @@ def find_pull_request(github_repo: str, issue_key: str) -> dict[str, Any] | None
             ]
 
     if not prs:
-        return None
+        return []
 
-    # Deduplicate by PR number
     by_number: dict[int, dict[str, Any]] = {}
     for pr in prs:
         by_number[int(pr["number"])] = pr
-    prs = list(by_number.values())
-    prs_sorted = sorted(
-        prs,
-        key=lambda p: parse_datetime(p.get("createdAt")) or datetime.min.replace(tzinfo=timezone.utc),
-        reverse=True,
-    )
-    return fetch_pr_details(github_repo, int(prs_sorted[0]["number"]))
+    numbers = sorted(by_number.keys())
+    return [fetch_pr_details(github_repo, n) for n in numbers]
 
 
 def fetch_pr_details(github_repo: str, pr_number: int) -> dict[str, Any]:
@@ -290,15 +460,13 @@ def pr_ready_for_review_at(
     return parse_datetime(pr.get("createdAt"))
 
 
-def collect_metrics_for_issue(
-    jira: JIRA,
-    github_repo: str,
+def metrics_for_pr(
     issue_key: str,
-    in_progress_status: str,
+    jira_url: str,
+    jira_at: datetime | None,
+    pr: dict[str, Any] | None,
+    github_repo: str,
 ) -> IssueMetrics:
-    jira_at = first_jira_in_progress(jira, issue_key, in_progress_status)
-    pr = find_pull_request(github_repo, issue_key)
-
     pr_number: int | None = None
     pr_url: str | None = None
     pr_author: str | None = None
@@ -316,6 +484,7 @@ def collect_metrics_for_issue(
 
     return IssueMetrics(
         jira_issue_key=issue_key,
+        jira_issue_url=jira_url,
         pr_number=pr_number,
         pr_url=pr_url,
         pr_author_login=pr_author,
@@ -328,12 +497,43 @@ def collect_metrics_for_issue(
     )
 
 
+def collect_metrics_for_issue(
+    jira: JIRA,
+    jira_site: str,
+    github_repo: str,
+    issue_key: str,
+    in_progress_status: str,
+) -> list[IssueMetrics]:
+    jira_at = first_jira_in_progress(jira, issue_key, in_progress_status)
+    jira_url = jira_issue_url(jira_site, issue_key)
+    prs = find_pull_requests(github_repo, issue_key)
+
+    if not prs:
+        return [metrics_for_pr(issue_key, jira_url, jira_at, None, github_repo)]
+
+    return [metrics_for_pr(issue_key, jira_url, jira_at, pr, github_repo) for pr in prs]
+
+
 def ensure_duckdb_table(conn: duckdb.DuckDBPyConnection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS _dora_schema_version (version INTEGER)
+        """
+    )
+    row = conn.execute("SELECT version FROM _dora_schema_version LIMIT 1").fetchone()
+    stored_version = row[0] if row else 0
+
+    if stored_version != SCHEMA_VERSION:
+        conn.execute(f"DROP TABLE IF EXISTS {DUCKDB_TABLE}")
+        conn.execute("DELETE FROM _dora_schema_version")
+        conn.execute(f"INSERT INTO _dora_schema_version VALUES ({SCHEMA_VERSION})")
+
     conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {DUCKDB_TABLE} (
-            jira_issue_key VARCHAR PRIMARY KEY,
-            pr_number INTEGER,
+            jira_issue_key VARCHAR NOT NULL,
+            jira_issue_url VARCHAR NOT NULL,
+            pr_number INTEGER NOT NULL,
             pr_url VARCHAR,
             pr_author_login VARCHAR,
             jira_in_progress_at TIMESTAMPTZ,
@@ -342,10 +542,40 @@ def ensure_duckdb_table(conn: duckdb.DuckDBPyConnection) -> None:
             minutes_jira_to_pr_ready DOUBLE,
             minutes_pr_ready_to_merged DOUBLE,
             minutes_jira_to_merged DOUBLE,
-            collected_at TIMESTAMPTZ DEFAULT current_timestamp
+            collected_at TIMESTAMPTZ DEFAULT current_timestamp,
+            PRIMARY KEY (jira_issue_key, pr_number)
         )
         """
     )
+    ensure_duckdb_views(conn)
+
+
+def ensure_duckdb_views(conn: duckdb.DuckDBPyConnection) -> None:
+    for sql in DORA_VIEWS.values():
+        conn.execute(sql)
+
+
+def print_query_table(conn: duckdb.DuckDBPyConnection, title: str, sql: str) -> None:
+    result = conn.execute(sql)
+    rows = result.fetchall()
+    cols = [d[0] for d in result.description]
+    print(f"\n=== {title} ===")
+    if not rows:
+        print("(no rows)")
+        return
+    widths = [len(c) for c in cols]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(str(cell)))
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*cols))
+    print(fmt.format(*["-" * w for w in widths]))
+    for row in rows:
+        print(fmt.format(*[str(c) if c is not None else "" for c in row]))
+
+
+def pr_number_for_db(pr_number: int | None) -> int:
+    return pr_number if pr_number is not None else NO_PR_NUMBER
 
 
 def save_metrics(conn: duckdb.DuckDBPyConnection, metrics: IssueMetrics) -> None:
@@ -353,6 +583,7 @@ def save_metrics(conn: duckdb.DuckDBPyConnection, metrics: IssueMetrics) -> None
         f"""
         INSERT OR REPLACE INTO {DUCKDB_TABLE} (
             jira_issue_key,
+            jira_issue_url,
             pr_number,
             pr_url,
             pr_author_login,
@@ -363,11 +594,12 @@ def save_metrics(conn: duckdb.DuckDBPyConnection, metrics: IssueMetrics) -> None
             minutes_pr_ready_to_merged,
             minutes_jira_to_merged,
             collected_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, current_timestamp)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, current_timestamp)
         """,
         [
             metrics.jira_issue_key,
-            metrics.pr_number,
+            metrics.jira_issue_url,
+            pr_number_for_db(metrics.pr_number),
             metrics.pr_url,
             metrics.pr_author_login,
             metrics.jira_in_progress_at,
@@ -385,7 +617,13 @@ def print_metrics(metrics: IssueMetrics) -> None:
         return dt.isoformat() if dt else "—"
 
     print(f"\n{metrics.jira_issue_key}")
-    print(f"  PR:              #{metrics.pr_number or '—'} by {metrics.pr_author_login or '—'}")
+    print(f"  Jira:            {metrics.jira_issue_url}")
+    pr_label = (
+        "—"
+        if metrics.pr_number is None or metrics.pr_number == NO_PR_NUMBER
+        else f"#{metrics.pr_number}"
+    )
+    print(f"  PR:              {pr_label} by {metrics.pr_author_login or '—'}")
     if metrics.pr_url:
         print(f"  PR URL:          {metrics.pr_url}")
     print(f"  1. Jira In Progress:     {fmt_dt(metrics.jira_in_progress_at)}")
@@ -524,13 +762,79 @@ def cmd_collect(args: argparse.Namespace) -> int:
     print(f"GitHub repo: {github_repo}")
     print(f"DuckDB:      {db_path}")
 
+    row_count = 0
     for key in keys:
-        metrics = collect_metrics_for_issue(jira, github_repo, key, in_progress_status)
-        save_metrics(conn, metrics)
-        print_metrics(metrics)
+        metrics_list = collect_metrics_for_issue(
+            jira, site, github_repo, key, in_progress_status
+        )
+        for metrics in metrics_list:
+            save_metrics(conn, metrics)
+            print_metrics(metrics)
+            row_count += 1
+
+    ensure_duckdb_views(conn)
+    print_dora_stats(conn)
 
     conn.close()
-    print(f"\nSaved {len(keys)} row(s) to table '{DUCKDB_TABLE}'.")
+    print(f"\nSaved {row_count} row(s) to table '{DUCKDB_TABLE}'.")
+    return 0
+
+
+def print_dora_stats(conn: duckdb.DuckDBPyConnection) -> None:
+    """Print DORA-oriented summaries from DuckDB views."""
+    sections = [
+        (
+            "Interval stats (team) — mean / median / p75 / p90 / p95 / min / max",
+            "SELECT interval_label, sample_size, mean_minutes, median_minutes, "
+            "p75_minutes, p90_minutes, p95_minutes, min_minutes, max_minutes, stddev_minutes "
+            "FROM v_dora_interval_stats",
+        ),
+        (
+            "Deployment frequency (PRs merged per day)",
+            "SELECT * FROM v_dora_deployment_frequency",
+        ),
+        (
+            "Merges per day per author",
+            "SELECT * FROM v_dora_merges_per_day_user",
+        ),
+        (
+            "Per-author summary",
+            "SELECT * FROM v_dora_user_summary",
+        ),
+        (
+            "Per-author interval stats",
+            "SELECT pr_author_login, interval_label, sample_size, mean_minutes, "
+            "median_minutes, p90_minutes, min_minutes, max_minutes "
+            "FROM v_dora_user_interval_stats",
+        ),
+        (
+            "PRs per Jira issue (rework signal)",
+            "SELECT * FROM v_dora_issue_pr_count",
+        ),
+        (
+            "Weekly throughput",
+            "SELECT * FROM v_dora_weekly_throughput",
+        ),
+    ]
+    print("\n" + "=" * 60)
+    print("DORA-style analytics (from DuckDB views)")
+    print("=" * 60)
+    for title, sql in sections:
+        print_query_table(conn, title, sql)
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    db_path = Path(args.db or env_optional("DUCKDB_PATH", "metrics.duckdb"))
+    if not db_path.is_absolute():
+        db_path = REPO_ROOT / db_path
+    if not db_path.exists():
+        raise SystemExit(f"Database not found: {db_path}. Run collect first.")
+
+    conn = duckdb.connect(str(db_path))
+    ensure_duckdb_table(conn)
+    print(f"DuckDB: {db_path}\n")
+    print_dora_stats(conn)
+    conn.close()
     return 0
 
 
@@ -579,6 +883,13 @@ def parse_args() -> argparse.Namespace:
     )
     add_shared_args(collect)
     collect.set_defaults(func=cmd_collect)
+
+    stats = sub.add_parser(
+        "stats",
+        help="Print DORA analytics from DuckDB views (no API calls)",
+    )
+    add_shared_args(stats)
+    stats.set_defaults(func=cmd_stats)
 
     args = parser.parse_args()
     if args.command is None:
